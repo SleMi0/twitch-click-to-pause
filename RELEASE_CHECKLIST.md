@@ -1,12 +1,13 @@
 # Release Checklist - Twitch Click to Pause
 
-**Prepared release:** `v1.1.3` (`twitch-click-to-pause-v1.1.3.zip`)
+**Current release:** `v1.1.3` (`twitch-click-to-pause-v1.1.3.zip`)
 **Release commit:** `d528dcdb7d33cf4e088710ded8970badb858c1c5` (`chore: release v1.1.3`)
-**Tag:** `v1.1.3` (annotated, local; not pushed yet)
+**Tag:** `v1.1.3` (annotated, pushed; points to `d528dcd`)
 **Asset:** `twitch-click-to-pause-v1.1.3.zip`, 26946 bytes
 **SHA256:** `9B14727944C88B949B4C30B145E601E592368471FB9DF6E2D8DBF94F34D38003`
-**Release URL (after publishing):** https://github.com/SleMi0/twitch-click-to-pause/releases/tag/v1.1.3
-**Status:** prepared locally; publication is pending real-browser smoke, push of `main`/tag, and GitHub Release creation.
+**Release URL:** https://github.com/SleMi0/twitch-click-to-pause/releases/tag/v1.1.3
+**Publication verification:** release tag `v1.1.3` points to `d528dcd`, `main` and the tag are pushed, one asset attached, GitHub asset digest matches, and the downloaded asset SHA256 and size match the local archive.
+**Status:** published (real Chrome/Twitch smoke for v1.1.3 was not run before publication; recorded in section 1 and release notes).
 
 ## 1. Preconditions (v1.1.3)
 
@@ -17,9 +18,9 @@
 - [x] Security review: no permissions, host permissions, network requests, storage, remote code, analytics, or telemetry added.
 - [x] ZIP contains only distribution files; every extracted entry SHA256 matches the working tree (manifest, source, icons, READMEs, LICENSE).
 - [x] ZIP SHA256 and size recorded above.
-- [ ] Real Chrome/Twitch smoke for v1.1.3 (Live/VOD/Clip, SPA, extension overlay, fullscreen, ads) — **NOT RUN**; required before publishing per section 5. Real browser behavior of `navigator.userActivation` propagation from extension iframes is also unverified.
-- [ ] Real ad insertion — **BLOCKED** (not observed); release notes must not claim ad support.
-- [ ] Extracted v1.1.3 ZIP loaded unpacked in a real browser — **NOT RUN** for this release prep.
+- [ ] Real Chrome/Twitch smoke for v1.1.3 (Live/VOD/Clip, SPA, extension overlay, fullscreen, ads) — **NOT RUN**; published on owner request without fresh browser smoke. Real browser behavior of `navigator.userActivation` propagation from extension iframes is also unverified.
+- [ ] Real ad insertion — **BLOCKED** (not observed); release notes do not claim ad support.
+- [ ] Extracted v1.1.3 ZIP loaded unpacked in a real browser — **NOT RUN**; ZIP entries were hash-verified against the working tree instead.
 
 ## 2. Version decision
 
@@ -51,25 +52,21 @@ Excluded: `tests/`, `AGENTS.md`, audit/report/plan documents, `FIX_PROGRESS.md`,
 - [x] Every entry SHA256 matches the working tree at release commit `d528dcd`.
 - [ ] ZIP size and SHA256 re-verified after downloading from GitHub Release (pending publication).
 
-## 4. Publish steps (pending)
+## 4. Publish steps
 
-- [ ] Push `main` and tag `v1.1.3`:
-  ```bash
-  git push origin main
-  git push origin v1.1.3
-  ```
-- [ ] Create GitHub Release `v1.1.3` with asset `twitch-click-to-pause-v1.1.3.zip` and notes from `CHANGELOG.md` `[1.1.3]`.
-- [ ] Download the attached asset, verify SHA256 `9B14727944C88B949B4C30B145E601E592368471FB9DF6E2D8DBF94F34D38003` and size `26946`.
-- [ ] Record publication verification and keep previous release for rollback.
-- [ ] Do not claim ads/real-browser coverage in release notes; list known limitations below.
+- [x] Push `main` and tag `v1.1.3` (`main` at `a8bb8bc`, tag `v1.1.3` at `d528dcd`).
+- [x] Create GitHub Release `v1.1.3` with asset `twitch-click-to-pause-v1.1.3.zip` and changelog/limitations notes.
+- [x] Download the attached asset, verify SHA256 `9B14727944C88B949B4C30B145E601E592368471FB9DF6E2D8DBF94F34D38003` and size `26946`.
+- [x] Record publication verification and keep previous release for rollback.
+- [x] Do not claim ads/real-browser coverage in release notes; limitations were included in release notes.
 
 ## 5. Do not publish if
 
-- Real Chrome/Twitch smoke is incomplete. **Currently triggered:** v1.1.3 browser smoke has not been run; complete it before pressing Publish.
+- Real Chrome/Twitch smoke is incomplete. **Acknowledged exception:** v1.1.3 was published on owner request without fresh real-browser smoke; this is recorded in section 1, `BROWSER_TEST_REPORT.md` section 13, and the release notes. Run browser smoke before future releases.
 - Ads were not tested and the release notes claim ad support. **Not triggered:** ads remain best-effort/BLOCKED and notes do not claim ad support.
 - `tests/` or audit/doc artifacts are included in the ZIP. **Not triggered:** ZIP contains only the nine distribution files listed above.
 - Version/permissions/manifest were changed without review. **Not triggered:** version is the only manifest metadata change; no permissions.
-- Release notes claim native `dblclick` during ads or real extension activation propagation was verified. **Not triggered** if notes/limitations from CHANGELOG/README are used.
+- Release notes claim native `dblclick` during ads or real extension activation propagation was verified. **Not triggered:** notes explicitly list those as unverified.
 
 ## 6. Known limitations to announce
 
