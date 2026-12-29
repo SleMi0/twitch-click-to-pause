@@ -219,3 +219,11 @@ Automated evidence: **48/48** in-repo tests at that run (current suite 95/95), *
 - Real ad insertion remains **BLOCKED** (not observed); the new ad guards are covered by unit tests only.
 - The user-reported intermittent occurrence was reproduced deterministically (state change injected inside the 400 ms window), not observed naturally.
 - Branded Chrome was not used in this round; Edge 157 is Chromium-based and ran the same unpacked MV3 extension.
+
+## 13. v1.1.3 release prep (2026-12-29)
+
+- **Mock-DOM tests:** `node --test tests/content.test.js` -> **95/95 pass**; `node --check src/content.js` -> PASS; `manifest.json` valid MV3, version `1.1.3`.
+- **Real-browser/Twitch smoke for v1.1.3:** **NOT RUN** in this release prep. All real-browser statements in sections 1-12 are historical (v1.1.1/v1.1.2) and are not fresh evidence for v1.1.3.
+- **Unverified for v1.1.3 in a real browser:** Twitch DOM selectors, preview/hover video markup, auto-hidden `opacity: 0` player controls, real ads/CTA behavior, real extension supervisor/nested iframe flow, `navigator.userActivation` propagation from cross-origin frames, fullscreen/theater transitions, SPA navigation, mobile/touch.
+- **Release artifact:** `twitch-click-to-pause-v1.1.3.zip`, 26946 bytes, SHA256 `9B14727944C88B949B4C30B145E601E592368471FB9DF6E2D8DBF94F34D38003`; contents hash-verified against working tree; not yet loaded unpacked in a browser.
+- **Status:** release prepared locally; publish only after real Chrome/Twitch smoke per `RELEASE_CHECKLIST.md` section 5.
