@@ -34,7 +34,7 @@ Twitch extension overlays (`*.ext-twitch.tv`) are rendered in a separate cross-o
 
 ### Option 1. Download from Releases (easiest)
 1. Go to the [Releases page](https://github.com/SleMi0/twitch-click-to-pause/releases)
-2. Download the ZIP archive of the latest release (e.g., `twitch-click-to-pause-v1.1.2.zip`)
+2. Download the ZIP archive of the latest release (e.g., `twitch-click-to-pause-v1.1.3.zip`)
 3. Extract the archive to a separate folder
 4. Open `chrome://extensions/`
 5. Enable **Developer mode** (toggle in the top-right corner)
