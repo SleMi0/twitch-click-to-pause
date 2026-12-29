@@ -41,9 +41,9 @@
 | F-22 | `pointInFrame` не проверяет границы координат и не учитывает border/rotation | Low | Compatibility/Coordinates | Confirmed code | Verified | Harness: null/bounds; border/padding code-reviewed; 59/59 |
 | F-23 | `about:blank`/`srcdoc` extension-фреймы не получают content script | Low | Compatibility/Manifest | Potential | Blocked | Real supervisor/nested frames are https ext-twitch.tv; no about:blank/srcdoc observed; no change made |
 | F-24 | Документация и комментарии расходятся с реализацией | Low | Documentation | Confirmed | Verified | READMEs updated with theater/fullscreen, overlay, ads, testing; comments updated |
-| F-25 | Нет автоматических тестов для state-machine | Informational | Code Quality/Testing | Confirmed | Verified | `tests/content.test.js`: 48 Node built-in tests, no dependencies, all pass |
+| F-25 | Нет автоматических тестов для state-machine | Informational | Code Quality/Testing | Confirmed | Verified | `tests/content.test.js`: 48 Node built-in tests at that stage (current suite 95 tests), no dependencies, all pass |
 | F-26 | Хрупкие селекторы и дублирование списков исключений | Informational | Architecture/Compatibility | Potential | Partially addressed | Real player/controls/chat selectors verified; F-13/F-08 reduced divergence; no broad refactor |
-| F-27 | Второй double click выходит из fullscreen в theater без чата (включая каналы с Twitch extension overlay) | High | Logic/Fullscreen/Overlay | Confirmed in real Chrome | Verified | Focused real-fullscreen Chrome for Testing и branded Chrome: `solaryhs`/`zackrawrr` ON → fullscreen → normal, chat visible; native reference same; 48/48 + 59/59 |
+| F-27 | Второй double click выходит из fullscreen в theater без чата (включая каналы с Twitch extension overlay) | High | Logic/Fullscreen/Overlay | Confirmed in real Chrome | Verified | Focused real-fullscreen Chrome for Testing и branded Chrome: `solaryhs`/`zackrawrr` ON → fullscreen → normal, chat visible; native reference same; 48/48 at that run (current 95/95) + 59/59 |
 
 > F-17 (wheel non-passive) не включён: в аудите гипотеза проверена и отклонена (passive по умолчанию для wheel на Document). Не является проблемой.
 
@@ -174,7 +174,7 @@
 ### Этап 18 — F-25 (in-repo tests)
 
 - **Изменения:** `tests/content.test.js` — 44 теста на Node built-in `node:test` + mock DOM/fake timers; `tests/README.md`; без npm-зависимостей и сборщика.
-- **Проверки:** `node --test tests/content.test.js` — 48/48 pass.
+- **Проверки:** `node --test tests/content.test.js` — 48/48 pass (исторический прогон; актуальный набор — 95/95).
 - **Ограничения:** mock DOM, не browser/Twitch; реальные сценарии — `MANUAL_TEST_CHECKLIST.md`/`BROWSER_TEST_REPORT.md`.
 
 ### Этап 19 — F-26 / reviewer minors
@@ -198,7 +198,7 @@
   1. Supervisor Twitch отправляет synthetic (untrusted) `dblclick` на iframe оверлея вдобавок к forwarded click pair; bridge также нажимал native fullscreen button → двойное действие.
   2. На каналах без overlay Twitch's player `dblclick` handler срабатывал раньше document-level swallow; marker брался из `event.timeStamp` и был на 386 ms старше delayed `dblclick` (окно 250 ms).
 - **Исправление:** `onDoubleClick` перенесён на window capture; marker = `performance.now()` после native button/fullscreen transition; окно 1000 ms; swallow только для того же player surface (controls/modal/other players не затрагиваются); synthetic iframe `dblclick` подавляется только после forwarded pair, которую обработал bridge.
-- **Проверки:** `node --test tests/content.test.js` — 48/48; external harness — 59/59; real focused probe: `solaryhs` ON, `zackrawrr` ON, native reference OFF — первый double click fullscreen, второй normal с чатом. То же подтверждено в branded Chrome 157.0.8103.79. Fullscreen API в automation нестабилен; focused probe гарантирует real fullscreen через headed-окно на переднем плане.
+- **Проверки:** `node --test tests/content.test.js` — 48/48 at that run (current 95/95); external harness — 59/59; real focused probe: `solaryhs` ON, `zackrawrr` ON, native reference OFF — первый double click fullscreen, второй normal с чатом. То же подтверждено в branded Chrome 157.0.8103.79. Fullscreen API в automation нестабилен; focused probe гарантирует real fullscreen через headed-окно на переднем плане.
 - **Ограничения:** mobile/touch; реальная реклама; real overlay button side effect; real modal/multiple players.
 
 ## 4. Независимое Code Review
@@ -209,13 +209,13 @@
 - **Остаточные Minor:** chat input (control) cancels pending by design; plain-div controls without cursor/role/tabindex outside player don't cancel; undetected modal backdrops; scaled+padded iframe; same-URL stream swap remains; README structure lists untracked audit files; in-repo tests added plus external harness.
 - **Real-browser review:** first Chrome for Testing run was 20 PASS / 3 FAIL / 2 BLOCKED due to harness issues (first video vs largest, chat off-screen, extra page/background, SPA setup). The harness now uses the largest video, 1920×1080 viewport, chat scroll, page cleanup, fresh plain-div page, dynamic live channel, and SPA from home; final is 25 PASS / 1 BLOCKED. An earlier Edge run had 6 live-resume timing FAILs; `waitUnpaused`/`readyState` polling fixed the test. VOD/clip resume is immediate. No extension code change was needed for the live reconnect delay.
 - **Theater/fullscreen:** Fullscreen API в automation нестабилен: Playwright-launched прогоны часто дают theater/full-window (`persistent-player--theatre`), но финальный suite сообщил `fullscreen: true`. Follow-up в headed focused Chrome показал реальный fullscreen и выявил F-27: второй double click с расширением уходил в theater без чата, тогда как native Twitch выходил в normal. Причины и исправление — этап 21. После исправления solaryhs/zackrawrr ON и native reference выходят в normal с чатом.
-- **Статус:** no Critical/Important regressions after the follow-up; 59/59 external harness assertions, 48/48 in-repo tests, Chrome for Testing 25 PASS + 1 BLOCKED, branded Chrome 22 PASS + 4 BLOCKED, 0 FAIL; overlay button remains manual-confirmation, focused real-fullscreen probes PASS.
+- **Статус:** no Critical/Important regressions after the follow-up; 59/59 external harness assertions, 48/48 in-repo tests at that run (current 95/95), Chrome for Testing 25 PASS + 1 BLOCKED, branded Chrome 22 PASS + 4 BLOCKED, 0 FAIL; overlay button remains manual-confirmation, focused real-fullscreen probes PASS.
 
 ## 5. Итоговые проверки
 
 - `node --check src/content.js` — OK.
 - `manifest.json` JSON parse — OK.
-- In-repo tests: `node --test tests/content.test.js` — **48/48 pass**.
+- In-repo tests: `node --test tests/content.test.js` - **48/48 pass** at that run (current suite 95/95).
 - External harness `fix-harness.js` — **59/59 assertions pass**.
 - Real browser (Google Chrome for Testing 157.0.8103.78, unpacked extension loaded): **25 PASS + 1 BLOCKED** (no real ad insertion observed); live/VOD/clip/SPA/fullscreen/theater/native controls/chat/extension overlay/nested iframe tested. See `BROWSER_TEST_REPORT.md`.
 - Branded Chrome 157.0.8103.79 (unpacked extension via CDP `Extensions.loadUnpacked`): **22 PASS + 4 BLOCKED, 0 FAIL**; same real-Twitch scenarios plus overlay and SPA.

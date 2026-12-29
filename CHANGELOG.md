@@ -4,6 +4,24 @@ All notable changes to Twitch Click to Pause are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project uses [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- Per-player isolation: pending clicks, playback restoration, and fullscreen fallback are now cancelled only for the affected player; actions on another player no longer cancel them.
+- Slow double clicks after `PENDING_TTL` restore playback; `pageIdentity()` includes the `collection` embed parameter.
+- Forwarded `detail=1 + detail=1` pairs now suppress the supervisor's duplicate synthetic `dblclick`.
+- Clicks on the video surface during an ad are suppressed without toggling playback; ad controls keep native behavior.
+- Preview/hover videos outside a player root are ignored on standard Twitch pages; plain-div controls, ARIA roles, child elements of `[onclick]` controls, hidden scoped buttons, `opacity: 0`, and `pointer-events: none` are handled consistently.
+- Extension bridge validates HTTPS origin/iframe with a default port; validates `id` (up to 128 chars), `detail`, coordinates, and message rate before dedup; requires prior forwarded click for `detail=2`; requires transient user activation; fails closed on unknown/non-Twitch parent origins (no `*` fallback); cancels only the overlapped player's pending state.
+- Fullscreen fallback is also cancelled by new trusted pointer/key actions and extension cancel messages.
+- Non-interactive full-size `img`/`svg` extension backgrounds pass through.
+
+### Added
+
+- Regression tests for the above; current suite: 95 mock-DOM tests.
+- Minimal CI workflow (`.github/workflows/checks.yml`) running syntax, manifest parse, and tests.
+
 ## [1.1.2] - 2026-11-16
 
 ### Fixed

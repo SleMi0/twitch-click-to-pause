@@ -24,7 +24,7 @@
 
 ## 2. Test categories
 
-- **A. Automated mock tests:** `node --test tests/content.test.js` — 48/48 pass; external harness — 59/59 assertions.
+- **A. Automated mock tests:** `node --test tests/content.test.js` — 48/48 pass at that run (current suite 95/95); external harness — 59/59 assertions.
 - **B. Real browser tests (Chrome for Testing):** extension load, content script, native controls, synthetic edge cases, SPA, overlay.
 - **B2. Branded Chrome tests:** the same suite against Google Chrome 157.0.8103.79 with the extension loaded through CDP; 22 PASS + 4 BLOCKED + 0 FAIL.
 - **C. Real Twitch tests:** Live `caedrel`, VOD `2921848532`, Clip `Unsightly...`, `solaryhs` extension overlay, directory→channel SPA.
@@ -190,7 +190,7 @@ The extension is ready for the **v1.1.1** source release with the documented lim
 - Real fullscreen exit (second double-click → normal layout with chat) was verified in focused branded Chrome probes on overlay (`solaryhs`) and non-overlay (`zackrawrr`) channels.
 - Real modal, scaled iframe, `about:blank`/`srcdoc`, multiple players, and mobile/touch remain manual/unverified.
 
-Automated evidence: **48/48** in-repo tests, **59/59** external harness assertions, Chrome for Testing **25 PASS + 1 BLOCKED**, branded Chrome **22 PASS + 4 BLOCKED**, focused fullscreen probes PASS on both browsers.
+Automated evidence: **48/48** in-repo tests at that run (current suite 95/95), **59/59** external harness assertions, Chrome for Testing **25 PASS + 1 BLOCKED**, branded Chrome **22 PASS + 4 BLOCKED**, focused fullscreen probes PASS on both browsers.
 ## 12. v1.1.2 patch verification (2026-11-16)
 
 **Environment:** Windows, Node.js 24.22.0, Microsoft Edge 157.0.4341.60 (Chromium), unpacked MV3 extension loaded with `--load-extension`, headless. Real Twitch: VOD `2921848532`, live channels `handofblood`/`krokoboss`/`nooreax`/`jokerdtv`, clip `caedrel/clip/UnsightlySullenHorseSquadGoals-cnOxH-atz3pnQAox`. No credentials used.
@@ -209,7 +209,7 @@ Automated evidence: **48/48** in-repo tests, **59/59** external harness assertio
 | Clip | `playing -> paused -> playing -> paused` | PASS |
 | Navigation between channels | click after navigation pauses | PASS |
 | Release ZIP | extracted archive loaded unpacked; isolated world `Twitch Click to Pause` present; pause/resume works | PASS |
-| Unit tests | `node --test tests/content.test.js` -> 56/56 | PASS |
+| Unit tests | `node --test tests/content.test.js` -> 56/56 (then; current 95/95) | PASS |
 | Tests against previous release source | `bed92b5` + new tests -> 51 pass, 4 fail | PASS (red-green) |
 
 **Limitations of this patch verification:**

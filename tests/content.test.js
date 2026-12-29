@@ -160,6 +160,7 @@ function makeHarness(opts = {}) {
   const doc = {
     body,
     documentElement,
+    referrer: opts.referrer || '',
     get fullscreenElement() { return state.fullscreenElement; },
     set fullscreenElement(v) { state.fullscreenElement = v; },
     addEventListener(type, fn, capture) {
@@ -207,7 +208,7 @@ function makeHarness(opts = {}) {
     location: {
       hostname: opts.hostname || 'www.twitch.tv',
       href: `https://${opts.hostname || 'www.twitch.tv'}/`,
-      ancestorOrigins: [],
+      ancestorOrigins: opts.ancestorOrigins || (opts.isIframe ? ['https://www.twitch.tv'] : []),
     },
     innerWidth: opts.innerWidth || 1280,
     innerHeight: opts.innerHeight || 720,
@@ -215,6 +216,8 @@ function makeHarness(opts = {}) {
       return {
         display: 'block',
         visibility: 'visible',
+        opacity: el && el.opacity !== undefined ? String(el.opacity) : '1',
+        pointerEvents: el && el.pointerEvents ? el.pointerEvents : 'auto',
         cursor: el && el.cursor ? el.cursor : 'auto',
         borderLeftWidth: '0px',
         borderRightWidth: '0px',
@@ -295,8 +298,8 @@ function makeHarness(opts = {}) {
     return event;
   }
 
-  function fireWinMessage(data, source, origin = 'https://abc.ext-twitch.tv') {
-    const event = { data, source, origin };
+  function fireWinMessage(data, source, origin = 'https://abc.ext-twitch.tv', isTrusted = true) {
+    const event = { data, source, origin, isTrusted };
     for (const l of state.winListeners.message || []) l.fn(event);
   }
 
@@ -1436,12 +1439,31 @@ test('extension bridge uses ancestor origin when available', () => {
       origin: h.state.parentMessages[0] && h.state.parentMessages[0].origin,
     });
 
-  const h2 = makeHarness({ hostname: 'abc.ext-twitch.tv', isIframe: true });
+  const h2 = makeHarness({ hostname: 'abc.ext-twitch.tv', isIframe: true, ancestorOrigins: [] });
   h2.userClick(h2.doc.body, { x: 10, y: 10, detail: 1 });
-  assert(h2.state.parentMessages[0] && h2.state.parentMessages[0].origin === '*',
-    'postMessage falls back to wildcard without ancestorOrigins', {
-      origin: h2.state.parentMessages[0] && h2.state.parentMessages[0].origin,
+  assert(h2.state.parentMessages.length === 0, 'no wildcard postMessage without a known parent origin', {
+    messages: h2.state.parentMessages.length,
+  });
+
+  const h3 = makeHarness({ hostname: 'abc.ext-twitch.tv', isIframe: true, ancestorOrigins: ['null'] });
+  h3.userClick(h3.doc.body, { x: 10, y: 10, detail: 1 });
+  assert(h3.state.parentMessages.length === 0, 'opaque parent origin receives no message', {
+    messages: h3.state.parentMessages.length,
+  });
+
+  const h4 = makeHarness({ hostname: 'abc.ext-twitch.tv', isIframe: true, ancestorOrigins: [] });
+  h4.doc.referrer = 'https://www.twitch.tv/embed/channel';
+  h4.userClick(h4.doc.body, { x: 10, y: 10, detail: 1 });
+  assert(h4.state.parentMessages[0] && h4.state.parentMessages[0].origin === 'https://www.twitch.tv',
+    'document.referrer fallback uses a concrete Twitch origin', {
+      origin: h4.state.parentMessages[0] && h4.state.parentMessages[0].origin,
     });
+
+  const h5 = makeHarness({ hostname: 'abc.ext-twitch.tv', isIframe: true, ancestorOrigins: ['https://evil.example'] });
+  h5.userClick(h5.doc.body, { x: 10, y: 10, detail: 1 });
+  assert(h5.state.parentMessages.length === 0, 'non-Twitch parent origin receives no message', {
+    messages: h5.state.parentMessages.length,
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -1542,9 +1564,9 @@ test('modal backdrop over video cancels pending click', () => {
 });
 
 // ---------------------------------------------------------------------------
-// Informational: ad overlap blocks clicks (known limitation, not a fix target)
+// Ad overlap blocks extension toggles and suppresses the player-surface click
 // ---------------------------------------------------------------------------
-test('ad overlap blocks clicks (known limitation)', () => {
+test('ad overlap blocks clicks and suppresses the player click', () => {
   const h = makeHarness();
   const video = h.makeVideo('video', { paused: false });
   const play = h.makeButton('play', { kind: 'play', video });
@@ -1555,7 +1577,715 @@ test('ad overlap blocks clicks (known limitation)', () => {
   h.state.topmost = video;
 
   h.userPointerDown(video);
-  h.userClick(video, { x: 400, y: 225, detail: 1 });
+  const click = h.userClick(video, { x: 400, y: 225, detail: 1 });
   h.clock.advance(1000);
-  console.log('INFO: toggleCount=' + h.state.toggleCount + ' (expected 0 while ad element overlaps)');
+  assert(h.state.toggleCount === 0, 'ad overlap blocked the extension toggle', {
+    toggleCount: h.state.toggleCount,
+  });
+  assert(click.propagationStopped === true, 'ad click did not reach Twitch handlers', {
+    stopped: !!click.propagationStopped,
+  });
+  assert(video.paused === false, 'video remained playing during the ad', { paused: video.paused });
+});
+
+// ---------------------------------------------------------------------------
+// Review 2026-12-29: shared visibility/interactive classification & root guard
+// ---------------------------------------------------------------------------
+test('preview video outside player root is ignored on standard page', () => {
+  const h = makeHarness();
+  const video = h.makeVideo('preview', {
+    paused: false,
+    rect: { left: 0, top: 0, right: 200, bottom: 120, width: 200, height: 120 },
+  });
+  h.state.topmost = video;
+  h.userPointerDown(video, { x: 100, y: 60 });
+  const click = h.userClick(video, { x: 100, y: 60, detail: 1 });
+  h.clock.advance(500);
+  assert(video.paused === false, 'preview video without player root stayed playing', { paused: video.paused });
+  assert(!click.propagationStopped, 'preview video click was not swallowed', { stopped: !!click.propagationStopped });
+});
+
+test('preview video is accepted on player.twitch.tv embed', () => {
+  const h = makeHarness({ hostname: 'player.twitch.tv' });
+  const video = h.makeVideo('embedVideo', { paused: false });
+  h.state.topmost = video;
+  h.userPointerDown(video);
+  h.userClick(video, { detail: 1 });
+  h.clock.advance(500);
+  assert(video.paused === true, 'embed video outside player root was toggled', { paused: video.paused });
+});
+
+test('plain div pointer control inside player does not toggle video', () => {
+  const h = makeHarness();
+  const video = h.makeVideo('video', { paused: false });
+  const p = h.makePlayer('player', { rect: video.rect, video });
+  const control = new MockElement('plainControl', {
+    rect: video.rect,
+    cursor: 'pointer',
+    attrs: { onclick: '' },
+    matchSelectors: ['[onclick]'],
+  });
+  control.parent = p;
+  h.state.topmost = control;
+  h.userPointerDown(control, { x: 400, y: 225 });
+  h.userClick(control, { x: 400, y: 225, detail: 1 });
+  h.clock.advance(500);
+  assert(video.paused === false, 'plain-div control did not toggle playback', { paused: video.paused });
+});
+
+test('role=checkbox control over video does not toggle', () => {
+  const h = makeHarness();
+  const video = h.makeVideo('video', { paused: false });
+  const p = h.makePlayer('player', { rect: video.rect, video });
+  const control = new MockElement('checkbox', {
+    rect: video.rect,
+    matchSelectors: ['[role="checkbox"]'],
+  });
+  control.parent = p;
+  h.state.topmost = control;
+  h.userPointerDown(control, { x: 400, y: 225 });
+  h.userClick(control, { x: 400, y: 225, detail: 1 });
+  h.clock.advance(500);
+  assert(video.paused === false, 'role=checkbox control did not toggle playback', { paused: video.paused });
+});
+
+test('child of onclick control cancels pending click', () => {
+  const h = makeHarness();
+  const { video } = basicVideo(h, { paused: false });
+  const div = new MockElement('clickable', {
+    rect: { left: 1000, top: 500, right: 1100, bottom: 550, width: 100, height: 50 },
+    attrs: { onclick: '' },
+    matchSelectors: ['[onclick]'],
+  });
+  const span = new MockElement('child', {
+    tagName: 'SPAN',
+    rect: div.rect,
+  });
+  span.parent = div;
+  h.userPointerDown(video);
+  h.userClick(video, { detail: 1 });
+  h.clock.advance(100);
+  h.state.topmost = span;
+  h.userPointerDown(span, { x: 1050, y: 525 });
+  h.clock.advance(300);
+  assert(video.paused === false, 'pending pause canceled by child of onclick control', { paused: video.paused });
+});
+
+test('opacity 0 ad does not block clicks', () => {
+  const h = makeHarness();
+  const video = h.makeVideo('video', { paused: false });
+  const play = h.makeButton('play', { kind: 'play', video });
+  const fsBtn = h.makeButton('fullscreen', { kind: 'fullscreen', video });
+  const ad = new MockElement('ad', {
+    rect: { left: 0, top: 0, right: 60, bottom: 30, width: 60, height: 30 },
+  });
+  ad.opacity = 0;
+  const player = h.makePlayer('player', { rect: video.rect, video, playButton: play, fullscreenButton: fsBtn });
+  player.querySelectorAll = () => [ad];
+  h.state.topmost = video;
+  h.userPointerDown(video);
+  h.userClick(video, { detail: 1 });
+  h.clock.advance(500);
+  assert(video.paused === true, 'invisible ad did not block the click', { paused: video.paused });
+});
+
+test('hidden video is not toggled', () => {
+  const h = makeHarness();
+  const video = h.makeVideo('video', { paused: false });
+  const p = h.makePlayer('player', { rect: video.rect, video });
+  video.parent = p;
+  video.opacity = 0;
+  h.state.topmost = video;
+  h.userPointerDown(video);
+  h.userClick(video, { detail: 1 });
+  h.clock.advance(500);
+  assert(video.paused === false, 'opacity 0 video was not toggled', { paused: video.paused });
+});
+
+test('pointer-events none video is not toggled', () => {
+  const h = makeHarness();
+  const video = h.makeVideo('video', { paused: false });
+  const p = h.makePlayer('player', { rect: video.rect, video });
+  video.parent = p;
+  video.pointerEvents = 'none';
+  h.state.topmost = p;
+  h.userPointerDown(video);
+  h.userClick(video, { detail: 1 });
+  h.clock.advance(500);
+  assert(video.paused === false, 'pointer-events none video was not toggled', { paused: video.paused });
+});
+
+test('hidden scoped play button is skipped', () => {
+  const h = makeHarness();
+  const video = h.makeVideo('video', { paused: false });
+  const hidden = h.makeButton('hidden', {
+    kind: 'play',
+    video,
+    rect: { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 },
+  });
+  const visible = h.makeButton('visible', { kind: 'play', video });
+  const fsBtn = h.makeButton('fullscreen', { kind: 'fullscreen', video });
+  h.makePlayer('player', {
+    rect: video.rect,
+    video,
+    playButton: hidden,
+    fullscreenButton: fsBtn,
+  });
+  h.state.topmost = video;
+  h.userPointerDown(video);
+  h.userClick(video, { detail: 1 });
+  h.clock.advance(500);
+  assert(hidden.clickCalls === 0, 'hidden scoped button was not clicked', { hiddenClicks: hidden.clickCalls });
+  assert(visible.clickCalls === 1, 'visible fallback button was clicked', { visibleClicks: visible.clickCalls });
+  assert(video.paused === true, 'playback paused through visible button', { paused: video.paused });
+});
+
+test('full-size img extension background passes through', () => {
+  const h = makeHarness({ hostname: 'abc.ext-twitch.tv', isIframe: true });
+  h.sandbox.location.ancestorOrigins = ['https://www.twitch.tv'];
+  const full = { left: 0, top: 0, right: 1280, bottom: 720, width: 1280, height: 720 };
+  const img = new MockElement('bg', {
+    tagName: 'IMG',
+    rect: full,
+    matchSelectors: ['img'],
+  });
+  h.userClick(img, { x: 10, y: 10, detail: 1 });
+  const clicks = h.state.parentMessages.filter((m) => m.data.type === 'twitch-click-to-pause:click');
+  assert(clicks.length === 1, 'full-size img background forwarded', { forwarded: clicks.length });
+});
+
+// ---------------------------------------------------------------------------
+// Review 2026-12-29: per-video cancellation/state, slow double click, identity
+// ---------------------------------------------------------------------------
+function makeTwoPlayers(h, opts = {}) {
+  const a = h.makeVideo('A', { paused: false });
+  const playA = h.makeButton('playA', { kind: 'play', video: a });
+  const fsA = h.makeButton('fsA', { kind: 'fullscreen', video: a, swallow: opts.swallowA });
+  h.makePlayer('playerA', { rect: a.rect, video: a, playButton: playA, fullscreenButton: fsA });
+  const bRect = { left: 900, top: 0, right: 1200, bottom: 300, width: 300, height: 300 };
+  const b = h.makeVideo('B', { paused: false, rect: bRect });
+  const playB = h.makeButton('playB', {
+    kind: 'play',
+    video: b,
+    rect: { left: 1000, top: 100, right: 1040, bottom: 140, width: 40, height: 40 },
+  });
+  const fsB = h.makeButton('fsB', {
+    kind: 'fullscreen',
+    video: b,
+    swallow: opts.swallowB,
+    rect: { left: 1100, top: 100, right: 1140, bottom: 140, width: 40, height: 40 },
+  });
+  const playerB = h.makePlayer('playerB', { rect: bRect, video: b, playButton: playB, fullscreenButton: fsB });
+  return { a, playA, fsA, playerA: a.player, b, playB, fsB, playerB };
+}
+
+test('pending click on player A survives pointerdown on player B control', () => {
+  const h = makeHarness();
+  const { a, playA, b, playB } = makeTwoPlayers(h);
+  h.state.topmost = a;
+  h.userPointerDown(a, { x: 400, y: 225 });
+  h.userClick(a, { x: 400, y: 225, detail: 1 });
+  h.clock.advance(100);
+  h.state.topmost = playB;
+  h.userPointerDown(playB, { x: 1020, y: 120 });
+  h.clock.advance(400);
+  assert(a.paused === true, 'pending pause on A survived pointerdown on B control', { aPaused: a.paused });
+  assert(playA.clickCalls === 1, 'A used its own play button', { playAClicks: playA.clickCalls });
+  assert(b.paused === false, 'B was not toggled by its control pointerdown', { bPaused: b.paused });
+});
+
+test('slow double click restore on A survives pointerdown on B', () => {
+  const h = makeHarness();
+  const { a, playA, b } = makeTwoPlayers(h);
+  h.state.topmost = a;
+  h.userPointerDown(a, { x: 400, y: 225 });
+  h.userClick(a, { x: 400, y: 225, detail: 1 });
+  h.clock.advance(500); // first click paused A at t=400
+  h.userPointerDown(a, { x: 400, y: 225 });
+  h.userClick(a, { x: 400, y: 225, detail: 2 });
+  a.paused = true; // Twitch/async player reverts during the restore window
+  h.clock.advance(100);
+  h.state.topmost = b;
+  h.userPointerDown(b, { x: 1000, y: 150 });
+  h.state.topmost = a;
+  h.clock.advance(2500);
+  assert(a.paused === false, 'restore for A was not cancelled by pointerdown on B', { aPaused: a.paused });
+  assert(playA.clickCalls >= 2, 'restore clicked A play button', { playAClicks: playA.clickCalls });
+});
+
+test('fullscreen fallback on A survives double click on B', () => {
+  const h = makeHarness();
+  const { a, fsA, b, playB, fsB } = makeTwoPlayers(h, { swallowA: true, swallowB: true });
+  h.state.topmost = a;
+  h.userPointerDown(a);
+  h.userClick(a, { detail: 1 });
+  h.clock.advance(100);
+  h.userPointerDown(a);
+  h.userClick(a, { detail: 2 }); // queues fallback A at t=500
+
+  h.clock.advance(50);
+  h.state.topmost = b;
+  h.userPointerDown(b, { x: 1000, y: 150 });
+  h.userClick(b, { x: 1000, y: 150, detail: 1 });
+  h.clock.advance(50);
+  h.userPointerDown(b, { x: 1000, y: 150 });
+  h.userClick(b, { x: 1000, y: 150, detail: 2 }); // B toggles at t=200
+  h.clock.advance(500);
+  assert(h.state.requestFullscreenCalls === 1, 'fallback A ran once', {
+    requestFullscreenCalls: h.state.requestFullscreenCalls,
+  });
+  assert(h.state.fullscreenElement && h.state.fullscreenElement.name === 'playerA',
+    'fallback entered fullscreen for player A', {
+      fullscreenElement: h.state.fullscreenElement && h.state.fullscreenElement.name,
+    });
+});
+
+test('Space cancels pending fullscreen fallback', () => {
+  const h = makeHarness();
+  const video = h.makeVideo('video', { paused: false });
+  const play = h.makeButton('play', { kind: 'play', video });
+  const fsBtn = h.makeButton('fullscreen', { kind: 'fullscreen', video, swallow: true });
+  h.makePlayer('player', { rect: video.rect, video, playButton: play, fullscreenButton: fsBtn });
+  h.state.topmost = video;
+  h.userPointerDown(video);
+  h.userClick(video, { detail: 1 });
+  h.clock.advance(100);
+  h.userPointerDown(video);
+  h.userClick(video, { detail: 2 });
+  h.clock.advance(150);
+  h.userKeyDown(' ');
+  h.clock.advance(600);
+  assert(h.state.requestFullscreenCalls === 0, 'fullscreen fallback was cancelled by Space', {
+    requestFullscreenCalls: h.state.requestFullscreenCalls,
+  });
+});
+
+test('trusted pointerdown cancels queued fullscreen fallback', () => {
+  const h = makeHarness();
+  const video = h.makeVideo('video', { paused: false });
+  const play = h.makeButton('play', { kind: 'play', video });
+  const fsBtn = h.makeButton('fullscreen', { kind: 'fullscreen', video, swallow: true });
+  h.makePlayer('player', { rect: video.rect, video, playButton: play, fullscreenButton: fsBtn });
+  h.state.topmost = video;
+  h.userPointerDown(video);
+  h.userClick(video, { detail: 1 });
+  h.clock.advance(100);
+  h.userPointerDown(video);
+  h.userClick(video, { detail: 2 });
+  h.clock.advance(100);
+  h.userPointerDown(video);
+  h.clock.advance(600);
+  assert(h.state.requestFullscreenCalls === 0, 'fullscreen fallback was cancelled by new pointerdown', {
+    requestFullscreenCalls: h.state.requestFullscreenCalls,
+  });
+});
+
+test('slow double click after PENDING_TTL still restores playback', () => {
+  const h = makeHarness();
+  const { video } = basicVideo(h, { paused: false });
+  h.userPointerDown(video);
+  h.userClick(video, { detail: 1 });
+  h.clock.advance(1300); // pause applied at 400, pending cleanup at 1200
+  assert(video.paused === true, 'precondition: first click paused video', { paused: video.paused });
+  h.userPointerDown(video);
+  h.userClick(video, { detail: 2 });
+  h.clock.advance(500);
+  assert(h.state.fullscreenClicks === 1, 'fullscreen toggled once', {
+    fullscreenClicks: h.state.fullscreenClicks,
+  });
+  assert(video.paused === false, 'playback restored after slow double click', { paused: video.paused });
+});
+
+test('collection query change discards pending click', () => {
+  const h = makeHarness();
+  const { video } = basicVideo(h, { paused: false });
+  h.sandbox.location.href = 'https://player.twitch.tv/?collection=a';
+  h.userPointerDown(video);
+  h.userClick(video, { detail: 1 });
+  h.sandbox.location.href = 'https://player.twitch.tv/?collection=b';
+  h.clock.advance(500);
+  assert(video.paused === false, 'collection change discarded pending click', { paused: video.paused });
+  assert(h.state.toggleCount === 0, 'no toggle after collection change', { toggleCount: h.state.toggleCount });
+});
+
+// ---------------------------------------------------------------------------
+// Review 2026-12-29: extension message hardening, ad suppression, forwarded dblclick
+// ---------------------------------------------------------------------------
+function basicExtensionHarness(opts = {}) {
+  const h = makeHarness();
+  const video = h.makeVideo('video', { paused: false });
+  const play = h.makeButton('play', { kind: 'play', video });
+  const fsBtn = h.makeButton('fullscreen', { kind: 'fullscreen', video });
+  h.makePlayer('player', { rect: video.rect, video, playButton: play, fullscreenButton: fsBtn });
+  const ext = h.makeIframe('ext', {
+    src: opts.src || 'https://abc.ext-twitch.tv/x',
+    rect: video.rect,
+    contentWindow: { id: 'ext' },
+  });
+  h.state.topmost = ext;
+  return { h, video, play, fsBtn, ext };
+}
+
+test('http extension origin is rejected', () => {
+  const { h, ext } = basicExtensionHarness();
+  h.fireWinMessage({ type: 'twitch-click-to-pause:click', x: 400, y: 225, detail: 1, id: 'http' }, ext.contentWindow, 'http://abc.ext-twitch.tv');
+  h.clock.advance(500);
+  assert(h.state.toggleCount === 0, 'http extension origin was rejected', { toggleCount: h.state.toggleCount });
+});
+
+test('non-default port extension origin and iframe src are rejected', () => {
+  const a = basicExtensionHarness();
+  a.h.fireWinMessage({ type: 'twitch-click-to-pause:click', x: 400, y: 225, detail: 1, id: 'port' }, a.ext.contentWindow, 'https://abc.ext-twitch.tv:8443');
+  a.h.clock.advance(500);
+  assert(a.h.state.toggleCount === 0, 'non-default port origin was rejected', { toggleCount: a.h.state.toggleCount });
+
+  const b = basicExtensionHarness({ src: 'https://abc.ext-twitch.tv:8443/x' });
+  b.h.fireWinMessage({ type: 'twitch-click-to-pause:click', x: 400, y: 225, detail: 1, id: 'portsrc' }, b.ext.contentWindow, 'https://abc.ext-twitch.tv:8443');
+  b.h.clock.advance(500);
+  assert(b.h.state.toggleCount === 0, 'non-default port iframe src was rejected', { toggleCount: b.h.state.toggleCount });
+
+  const c = basicExtensionHarness({ src: 'http://abc.ext-twitch.tv/x' });
+  c.h.fireWinMessage({ type: 'twitch-click-to-pause:click', x: 400, y: 225, detail: 1, id: 'httpsrc' }, c.ext.contentWindow, 'https://abc.ext-twitch.tv');
+  c.h.clock.advance(500);
+  assert(c.h.state.toggleCount === 0, 'http iframe src was rejected', { toggleCount: c.h.state.toggleCount });
+});
+
+test('oversized and missing forwarded ids are rejected before dedup', () => {
+  const a = basicExtensionHarness();
+  a.h.fireWinMessage({ type: 'twitch-click-to-pause:click', x: 400, y: 225, detail: 1, id: 'x'.repeat(129) }, a.ext.contentWindow);
+  a.h.clock.advance(500);
+  assert(a.h.state.toggleCount === 0, 'oversized id was rejected', { toggleCount: a.h.state.toggleCount });
+  const mapA = trackingMaps[trackingMaps.length - 1];
+  assert(mapA.size === 0, 'oversized id was not stored in dedup map', { size: mapA.size });
+
+  const b = basicExtensionHarness();
+  b.h.fireWinMessage({ type: 'twitch-click-to-pause:click', x: 400, y: 225, detail: 1 }, b.ext.contentWindow);
+  b.h.clock.advance(500);
+  assert(b.h.state.toggleCount === 0, 'missing id was rejected', { toggleCount: b.h.state.toggleCount });
+});
+
+test('invalid detail with huge id is not stored before validation', () => {
+  const { h, ext } = basicExtensionHarness();
+  h.fireWinMessage({ type: 'twitch-click-to-pause:click', x: 400, y: 225, detail: 99, id: 'x'.repeat(100000) }, ext.contentWindow);
+  const map = trackingMaps[trackingMaps.length - 1];
+  assert(map.size === 0, 'invalid detail message was not stored in dedup map', { size: map.size });
+});
+
+test('forwarded detail=2 without a prior forwarded click is rejected', () => {
+  const { h, ext } = basicExtensionHarness();
+  h.fireWinMessage({ type: 'twitch-click-to-pause:click', x: 400, y: 225, detail: 2, id: 'lone' }, ext.contentWindow);
+  h.clock.advance(500);
+  assert(h.state.fullscreenClicks === 0, 'lone detail=2 did not toggle fullscreen', {
+    fullscreenClicks: h.state.fullscreenClicks,
+  });
+
+  h.fireWinMessage({ type: 'twitch-click-to-pause:click', x: 400, y: 225, detail: 1, id: 'pair1' }, ext.contentWindow);
+  h.clock.advance(100);
+  h.fireWinMessage({ type: 'twitch-click-to-pause:click', x: 400, y: 225, detail: 2, id: 'pair2' }, ext.contentWindow);
+  h.clock.advance(500);
+  assert(h.state.fullscreenClicks === 1, 'valid forwarded pair toggled fullscreen', {
+    fullscreenClicks: h.state.fullscreenClicks,
+  });
+});
+
+test('forwarded message flood is rate limited', () => {
+  const { h, ext } = basicExtensionHarness();
+  for (let i = 0; i < 25; i += 1) {
+    h.fireWinMessage({ type: 'twitch-click-to-pause:click', x: 400, y: 225, detail: 1, id: 'flood-' + i }, ext.contentWindow);
+  }
+  const map = trackingMaps[trackingMaps.length - 1];
+  assert(map.size === 20, 'only rate-limited forwarded messages were stored', { size: map.size });
+  h.clock.advance(500);
+});
+
+test('inactive user activation rejects forwarded click', () => {
+  const { h, ext } = basicExtensionHarness();
+  h.sandbox.navigator = { userActivation: { isActive: false } };
+  h.fireWinMessage({ type: 'twitch-click-to-pause:click', x: 400, y: 225, detail: 1, id: 'noact' }, ext.contentWindow);
+  h.clock.advance(500);
+  assert(h.state.toggleCount === 0, 'forwarded click without user activation was rejected', {
+    toggleCount: h.state.toggleCount,
+  });
+
+  h.sandbox.navigator = { userActivation: { isActive: true } };
+  h.fireWinMessage({ type: 'twitch-click-to-pause:click', x: 400, y: 225, detail: 1, id: 'act' }, ext.contentWindow);
+  h.clock.advance(500);
+  assert(h.state.toggleCount === 1, 'forwarded click with user activation was accepted', {
+    toggleCount: h.state.toggleCount,
+  });
+});
+
+test('untrusted synthetic MessageEvent is rejected', () => {
+  const { h, ext } = basicExtensionHarness();
+  h.fireWinMessage({ type: 'twitch-click-to-pause:click', x: 400, y: 225, detail: 1, id: 'synthetic' }, ext.contentWindow, 'https://abc.ext-twitch.tv', false);
+  h.clock.advance(500);
+  assert(h.state.toggleCount === 0, 'untrusted MessageEvent was rejected', { toggleCount: h.state.toggleCount });
+});
+
+test('ad click on video surface is swallowed without toggling', () => {
+  const h = makeHarness();
+  const video = h.makeVideo('video', { paused: false });
+  const play = h.makeButton('play', { kind: 'play', video });
+  const fsBtn = h.makeButton('fullscreen', { kind: 'fullscreen', video });
+  const ad = new MockElement('ad', { rect: { left: 0, top: 0, right: 60, bottom: 30, width: 60, height: 30 } });
+  const player = h.makePlayer('player', { rect: video.rect, video, playButton: play, fullscreenButton: fsBtn });
+  player.querySelectorAll = () => [ad];
+  h.state.topmost = video;
+  h.userPointerDown(video);
+  const click = h.userClick(video, { detail: 1 });
+  h.clock.advance(1000);
+  assert(h.state.toggleCount === 0, 'click during ad did not toggle playback', { toggleCount: h.state.toggleCount });
+  assert(click.propagationStopped === true, 'ad video click stopped propagation', {
+    stopped: !!click.propagationStopped,
+  });
+  assert(click.immediateStopped === true, 'ad video click stopped immediate propagation', {
+    stopped: !!click.immediateStopped,
+  });
+});
+
+test('ad CTA button click is not swallowed', () => {
+  const h = makeHarness();
+  const video = h.makeVideo('video', { paused: false });
+  const play = h.makeButton('play', { kind: 'play', video });
+  const fsBtn = h.makeButton('fullscreen', { kind: 'fullscreen', video });
+  const ad = new MockElement('ad', { rect: { left: 0, top: 0, right: 60, bottom: 30, width: 60, height: 30 } });
+  const cta = h.makeButton('cta', {
+    kind: 'play',
+    video,
+    rect: { left: 300, top: 200, right: 400, bottom: 240, width: 100, height: 40 },
+  });
+  const player = h.makePlayer('player', { rect: video.rect, video, playButton: play, fullscreenButton: fsBtn });
+  player.querySelectorAll = () => [ad];
+  cta.parent = player;
+  h.state.topmost = cta;
+  const click = h.userClick(cta, { x: 350, y: 220, detail: 1 });
+  h.clock.advance(500);
+  assert(!click.propagationStopped, 'ad CTA click kept its native propagation', {
+    stopped: !!click.propagationStopped,
+  });
+});
+
+test('forwarded detail=1 + detail=1 suppresses supervisor synthetic dblclick', () => {
+  const h = makeHarness();
+  const { video } = basicVideo(h, { paused: false });
+  const ext = h.makeIframe('ext', {
+    src: 'https://supervisor.ext-twitch.tv/supervisor/v1/index.html',
+    rect: video.rect,
+    contentWindow: { id: 'ext' },
+  });
+  h.state.topmost = ext;
+  h.fireWinMessage({ type: 'twitch-click-to-pause:click', x: 400, y: 225, detail: 1, id: 'time1' }, ext.contentWindow);
+  h.clock.advance(100);
+  h.fireWinMessage({ type: 'twitch-click-to-pause:click', x: 400, y: 225, detail: 1, id: 'time2' }, ext.contentWindow);
+  assert(h.state.fullscreenClicks === 1, 'time-based forwarded double toggled fullscreen once', {
+    fullscreenClicks: h.state.fullscreenClicks,
+  });
+  const synthetic = h.userDblClick(ext, { isTrusted: false });
+  assert(synthetic.propagationStopped === true, 'synthetic dblclick was swallowed', {
+    stopped: !!synthetic.propagationStopped,
+  });
+  h.clock.advance(500);
+});
+
+test('cancel from frame over player A clears only player A pending click', () => {
+  const h = makeHarness();
+  const { a, b } = makeTwoPlayers(h);
+  const ext = h.makeIframe('ext', {
+    src: 'https://abc.ext-twitch.tv/x',
+    rect: a.rect,
+    contentWindow: { id: 'ext' },
+  });
+  h.state.topmost = b;
+  h.userPointerDown(b, { x: 1000, y: 150 });
+  h.userClick(b, { x: 1000, y: 150, detail: 1 });
+  h.clock.advance(10);
+  h.state.topmost = a;
+  h.userPointerDown(a, { x: 400, y: 225 });
+  h.userClick(a, { x: 400, y: 225, detail: 1 });
+  h.clock.advance(10);
+  h.fireWinMessage({ type: 'twitch-click-to-pause:cancel' }, ext.contentWindow);
+  h.clock.advance(500);
+  assert(a.paused === false, 'A pending click was cancelled by its extension frame', { aPaused: a.paused });
+  assert(b.paused === true, 'B pending click survived cancel from another player frame', { bPaused: b.paused });
+});
+
+test('cancel from frame not overlapping video is ignored', () => {
+  const h = makeHarness();
+  const { video } = basicVideo(h, { paused: false });
+  const ext = h.makeIframe('ext', {
+    src: 'https://abc.ext-twitch.tv/x',
+    rect: { left: 2000, top: 100, right: 2100, bottom: 200, width: 100, height: 100 },
+    contentWindow: { id: 'ext' },
+  });
+  h.userPointerDown(video);
+  h.userClick(video, { detail: 1 });
+  h.clock.advance(10);
+  h.fireWinMessage({ type: 'twitch-click-to-pause:cancel' }, ext.contentWindow);
+  h.clock.advance(500);
+  assert(video.paused === true, 'cancel without frame overlap did not clear pending click', { paused: video.paused });
+});
+
+// ---------------------------------------------------------------------------
+// Final review fixes: auto-hidden controls, preview scoping, stale gates, relay
+// ---------------------------------------------------------------------------
+test('opacity-0 scoped play button is still preferred', () => {
+  const h = makeHarness();
+  const video = h.makeVideo('video', { paused: false });
+  const play = h.makeButton('play', { kind: 'play', video });
+  play.opacity = 0;
+  const fsBtn = h.makeButton('fullscreen', { kind: 'fullscreen', video });
+  h.makePlayer('player', { rect: video.rect, video, playButton: play, fullscreenButton: fsBtn });
+  h.state.topmost = video;
+  h.userPointerDown(video);
+  h.userClick(video, { detail: 1 });
+  h.clock.advance(500);
+  assert(play.clickCalls === 1, 'opacity-0 native play button was clicked', { clickCalls: play.clickCalls });
+  assert(video.paused === true, 'playback paused through the native button', { paused: video.paused });
+});
+
+test('opacity-0 scoped fullscreen button is still preferred', () => {
+  const h = makeHarness();
+  const video = h.makeVideo('video', { paused: false });
+  const play = h.makeButton('play', { kind: 'play', video });
+  const fsBtn = h.makeButton('fullscreen', { kind: 'fullscreen', video });
+  fsBtn.opacity = 0;
+  h.makePlayer('player', { rect: video.rect, video, playButton: play, fullscreenButton: fsBtn });
+  h.state.topmost = video;
+  h.userPointerDown(video);
+  h.userClick(video, { detail: 1 });
+  h.clock.advance(100);
+  h.userPointerDown(video);
+  h.userClick(video, { detail: 2 });
+  h.clock.advance(500);
+  assert(fsBtn.clickCalls === 1, 'opacity-0 native fullscreen button was clicked', {
+    clickCalls: fsBtn.clickCalls,
+  });
+  assert(h.state.requestFullscreenCalls === 0, 'native fullscreen button did not fall back to API', {
+    requestFullscreenCalls: h.state.requestFullscreenCalls,
+  });
+});
+
+test('pointerdown on preview video outside player cancels queued fullscreen fallback', () => {
+  const h = makeHarness();
+  const { video } = basicVideo(h, { paused: false });
+  const fsBtn = h.makeButton('fullscreen', { kind: 'fullscreen', video, swallow: true });
+  video.player.querySelectorMap[FULLSCREEN] = fsBtn;
+  const preview = h.makeVideo('preview', {
+    paused: false,
+    rect: { left: 2000, top: 0, right: 2200, bottom: 120, width: 200, height: 120 },
+  });
+  preview.matchSelectors = ['video'];
+  h.state.topmost = video;
+  h.userPointerDown(video);
+  h.userClick(video, { detail: 1 });
+  h.clock.advance(100);
+  h.userPointerDown(video);
+  h.userClick(video, { detail: 2 });
+  h.clock.advance(100);
+  h.state.topmost = preview;
+  h.userPointerDown(preview, { x: 2100, y: 60 });
+  h.clock.advance(500);
+  assert(h.state.requestFullscreenCalls === 0, 'preview pointerdown cancelled global fallback', {
+    requestFullscreenCalls: h.state.requestFullscreenCalls,
+  });
+});
+
+test('wheel over preview video outside player cancels playback restore globally', () => {
+  const h = makeHarness();
+  const { video, play } = basicVideo(h, { paused: false });
+  const preview = h.makeVideo('preview', {
+    paused: false,
+    rect: { left: 2000, top: 0, right: 2200, bottom: 120, width: 200, height: 120 },
+  });
+  preview.matchSelectors = ['video'];
+  h.state.topmost = video;
+  h.userPointerDown(video);
+  h.userClick(video, { detail: 1 });
+  h.clock.advance(500);
+  h.userPointerDown(video);
+  h.userClick(video, { detail: 2 });
+  video.paused = true; // async player reverts during restore
+  h.clock.advance(100);
+  h.fireDoc('wheel', {
+    isTrusted: true,
+    target: preview,
+    clientX: 2100,
+    clientY: 60,
+  });
+  h.clock.advance(2500);
+  assert(video.paused === true, 'restore was cancelled by wheel outside player', { paused: video.paused });
+  assert(play.clickCalls === 2, 'no extra restore clicks after wheel', { clickCalls: play.clickCalls });
+});
+
+test('outside interactive control over video cancels pending clicks of every player', () => {
+  const h = makeHarness();
+  const { a, b } = makeTwoPlayers(h);
+  const outside = new MockElement('outsideButton', {
+    tagName: 'BUTTON',
+    rect: { left: 300, top: 200, right: 500, bottom: 250, width: 200, height: 50 },
+    matchSelectors: ['button'],
+  });
+  h.state.topmost = b;
+  h.userPointerDown(b, { x: 1000, y: 150 });
+  h.userClick(b, { x: 1000, y: 150, detail: 1 });
+  h.clock.advance(10);
+  h.state.topmost = outside;
+  h.userPointerDown(outside, { x: 400, y: 225 });
+  h.state.topmost = a;
+  h.clock.advance(500);
+  assert(b.paused === false, 'outside interactive control cancelled pending click on B', { bPaused: b.paused });
+});
+
+test('forwarded detail=2 after cancel is rejected', () => {
+  const { h, ext } = basicExtensionHarness();
+  h.fireWinMessage({ type: 'twitch-click-to-pause:click', x: 400, y: 225, detail: 1, id: 'before-cancel' }, ext.contentWindow);
+  h.clock.advance(10);
+  h.fireWinMessage({ type: 'twitch-click-to-pause:cancel' }, ext.contentWindow);
+  h.clock.advance(10);
+  h.fireWinMessage({ type: 'twitch-click-to-pause:click', x: 400, y: 225, detail: 2, id: 'after-cancel' }, ext.contentWindow);
+  h.clock.advance(500);
+  assert(h.state.fullscreenClicks === 0, 'detail=2 after cancel did not toggle fullscreen', {
+    fullscreenClicks: h.state.fullscreenClicks,
+  });
+});
+
+test('late lone detail=2 after a time-based double pair is rejected', () => {
+  const { h, ext } = basicExtensionHarness();
+  h.fireWinMessage({ type: 'twitch-click-to-pause:click', x: 400, y: 225, detail: 1, id: 'pair-a' }, ext.contentWindow);
+  h.clock.advance(100);
+  h.fireWinMessage({ type: 'twitch-click-to-pause:click', x: 400, y: 225, detail: 1, id: 'pair-b' }, ext.contentWindow);
+  h.clock.advance(100);
+  h.fireWinMessage({ type: 'twitch-click-to-pause:click', x: 400, y: 225, detail: 2, id: 'lone-late' }, ext.contentWindow);
+  h.clock.advance(500);
+  assert(h.state.fullscreenClicks === 1, 'late lone detail=2 did not toggle fullscreen again', {
+    fullscreenClicks: h.state.fullscreenClicks,
+  });
+});
+
+test('inactive forwarded flood still consumes rate limit', () => {
+  const { h, ext } = basicExtensionHarness();
+  h.sandbox.navigator = { userActivation: { isActive: false } };
+  for (let i = 0; i < 20; i += 1) {
+    h.fireWinMessage({ type: 'twitch-click-to-pause:click', x: 400, y: 225, detail: 1, id: 'inactive-' + i }, ext.contentWindow);
+  }
+  h.sandbox.navigator = { userActivation: { isActive: true } };
+  h.fireWinMessage({ type: 'twitch-click-to-pause:click', x: 400, y: 225, detail: 1, id: 'active-after-flood' }, ext.contentWindow);
+  h.clock.advance(500);
+  assert(h.state.toggleCount === 0, 'active click after inactive flood was rate limited', {
+    toggleCount: h.state.toggleCount,
+  });
+});
+
+test('nested relay rejects messages without user activation', () => {
+  const h = makeHarness({ hostname: 'supervisor.ext-twitch.tv', isIframe: true });
+  h.sandbox.navigator = { userActivation: { isActive: false } };
+  const child = h.makeIframe('child', {
+    src: 'https://abc.ext-twitch.tv/x',
+    rect: { left: 200, top: 100, right: 1000, bottom: 700, width: 800, height: 600 },
+    contentWindow: { id: 'child' },
+  });
+  h.fireWinMessage({ type: 'twitch-click-to-pause:click', x: 100, y: 50, detail: 1, id: 'relay-inactive' }, child.contentWindow);
+  assert(h.state.parentMessages.length === 0, 'nested relay did not forward inactive message', {
+    messages: h.state.parentMessages.length,
+  });
 });

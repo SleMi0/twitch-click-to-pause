@@ -14,7 +14,7 @@
 - [x] All intended code fixes are committed/reviewed (independent subagent code review, two passes).
 - [x] `node --check src/content.js` passes.
 - [x] `manifest.json` parses and is valid MV3; `"version"` is `1.1.2`.
-- [x] `node --test tests/content.test.js` passes (56 tests).
+- [x] `node --test tests/content.test.js` passes (56 tests at v1.1.2; current suite 95 tests after follow-up fixes).
 - [x] The new regression tests fail on the previous release source (`bed92b5`: 51/55 pass, 4 fail).
 - [x] Real-browser checks for this patch: delayed-click inversion (before/after), live pause held for 8 s with exactly one synthetic toggle, live resume, VOD double click/native control/seekbar smoke, clip pause/resume, click after channel navigation.
 - [x] The extracted release ZIP loads as an unpacked extension; the isolated world `Twitch Click to Pause` is present and pause/resume works on a real VOD.

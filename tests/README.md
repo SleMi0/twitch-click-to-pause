@@ -27,15 +27,17 @@ TEST_FILTER=pending node --test tests/content.test.js
 
 ## What is covered
 
-- Single click, double click, slow double click, triple click.
-- `pendingClick` cancellation by controls, keyboard, chat input, and extension-control cancel messages.
-- Per-video pending state, cross-video isolation, stale video removal, URL identity (source changes intentionally ignored).
+- Single click, double click, slow double click (including beyond `PENDING_TTL`), triple click.
+- `pendingClick` cancellation by controls, keyboard, chat input, and extension-control cancel messages; per-player scoped cancellation so player B does not cancel player A.
+- Per-video pending/restore/fullscreen fallback state, cross-video isolation, stale video removal, URL identity (source changes intentionally ignored), `collection` query identity.
 - Chat input (control) and chat text (`tabindex="-1"`) classification; re-initialization does not duplicate listeners.
-- Playback restore, async native-toggle guard, disabled native button, cross-player button ownership.
-- Fullscreen/theater fallback, Esc cancellation, swallowed native fullscreen click.
-- Content-gate rescue, synthetic clicks, window-capture dblclick swallow, same-surface target check, supervisor synthetic iframe dblclick suppression.
-- iframe message origin/source, coordinate bounds, detail validation, dedup cap, nested relay, scaled+padded mapping, concrete `targetOrigin`.
-- Extension bridge background/control/canvas/role/opt-out classification.
+- Playback restore, async native-toggle guard, disabled native button, hidden and `opacity: 0` native buttons, cross-player button ownership.
+- Fullscreen/theater fallback, Esc/Space/pointer cancellation, swallowed native fullscreen click.
+- Content-gate rescue, synthetic clicks, window-capture dblclick swallow, same-surface target check, supervisor synthetic iframe dblclick suppression (including time-based `detail=1 + detail=1`).
+- Preview/hover video outside player root vs `player.twitch.tv`/`/embed/`; plain-div and ARIA-role controls; child of `[onclick]`; `opacity: 0` and `pointer-events: none`.
+- Ad click suppression on the video surface and ad CTA pass-through.
+- iframe message origin/source (HTTPS only, default port), activation, rate limit, strict id/detail/coordinate validation before dedup, `detail=2` prior-click requirement, dedup cap, nested relay, scaled+padded mapping, concrete fail-closed parent `targetOrigin`/referrer fallback.
+- Extension bridge background/control/canvas/img/role/opt-out classification.
 - URL hash/query behavior and player channel query identity.
 - Modal backdrop, chat text, and plain-div control classification.
 

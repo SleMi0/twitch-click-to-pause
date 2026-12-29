@@ -24,6 +24,10 @@
   // How long the last click is remembered, so a slow double click can still undo
   // the playback toggle that has already happened.
   const PENDING_TTL = 1200;
+  // A slow OS double click can arrive after the pending entry is cleaned up.
+  // Remember the last applied single click per video so playback can still be
+  // restored without keeping the pending timer alive indefinitely.
+  const DBLCLICK_REMEMBER_TTL = 5000;
   // Do not retry a playback restore immediately: the native button may update
   // video.paused asynchronously (React state, re-render, live reconnect).
   const RESTORE_RETRY_GUARD = 600;
@@ -57,6 +61,28 @@
   // fullscreen toggle twice; the second exit then lands in theater mode.
   // Remember the forwarded pair so only that synthetic event is swallowed.
   let lastForwardedDoubleClickTime = null;
+
+  const INTERACTIVE_ROLE_SELECTOR = [
+    '[role="button"]',
+    '[role="link"]',
+    '[role="slider"]',
+    '[role="menu"]',
+    '[role="menubar"]',
+    '[role="menuitem"]',
+    '[role="checkbox"]',
+    '[role="switch"]',
+    '[role="textbox"]',
+    '[role="combobox"]',
+    '[role="tab"]',
+    '[role="option"]',
+    '[role="radio"]',
+    '[role="radiogroup"]',
+    '[role="application"]',
+    '[role="grid"]',
+    '[role="listbox"]',
+    '[role="dialog"]',
+    '[role="alertdialog"]',
+  ].join(',');
 
   // Elements that must keep their native behavior (controls, menus, links, chat, etc.).
   const IGNORE_SELECTOR = [
@@ -120,17 +146,44 @@
   const FORWARDED_CLICK_TTL = 2000;
   // Bound the dedup map even when a source floods unique ids within the TTL.
   const MAX_FORWARDED_CLICKS = 100;
+  const MAX_FORWARDED_ID_LENGTH = 128;
+  const FORWARDED_ID_PATTERN = /^[A-Za-z0-9._:-]+$/;
+  const FORWARDED_RATE_WINDOW = 1000;
+  const MAX_FORWARDED_MESSAGES = 20;
   let forwardedClickSequence = 0;
+  let forwardedClickEpoch = 0;
   const seenForwardedClicks = new Map();
+  const forwardedRateLimits = new WeakMap();
+  const lastForwardedClickByVideo = new WeakMap();
 
   function isExtensionHost(hostname) {
     return hostname === EXTENSION_HOST || hostname.endsWith(`.${EXTENSION_HOST}`);
   }
 
+  function isSecureUrl(url) {
+    return url.protocol === 'https:' && url.port === '';
+  }
+
+  function isTwitchHost(hostname) {
+    return hostname === 'twitch.tv' || hostname.endsWith('.twitch.tv');
+  }
+
+  function isAllowedParentOrigin(origin) {
+    if (typeof origin !== 'string' || !origin) return false;
+    try {
+      const url = new URL(origin);
+      if (!isSecureUrl(url)) return false;
+      return isTwitchHost(url.hostname) || isExtensionHost(url.hostname);
+    } catch {
+      return false;
+    }
+  }
+
   function isExtensionOrigin(origin) {
     if (typeof origin !== 'string' || !origin) return false;
     try {
-      return isExtensionHost(new URL(origin).hostname);
+      const url = new URL(origin);
+      return isSecureUrl(url) && isExtensionHost(url.hostname);
     } catch {
       return false;
     }
@@ -138,23 +191,63 @@
 
   // The immediate parent of an extension frame is a Twitch page or another
   // ext-twitch.tv supervisor. Chrome exposes its origin without a handshake.
-  // Fall back to '*' only when the browser cannot provide it (opaque origins).
+  // Fail closed when the parent origin is missing, opaque, or not on a trusted
+  // Twitch/extension host; document.referrer is only a fallback when the
+  // browser could not provide ancestorOrigins at all.
   function parentTargetOrigin() {
     const origins = location.ancestorOrigins;
     if (origins && origins.length > 0) {
       const origin = origins[0];
-      if (origin && origin !== 'null') return origin;
+      return isAllowedParentOrigin(origin) ? origin : null;
     }
-    return '*';
+    if (typeof document.referrer === 'string' && document.referrer) {
+      try {
+        const origin = new URL(document.referrer).origin;
+        if (isAllowedParentOrigin(origin)) return origin;
+      } catch {
+        // Ignore an unparseable referrer.
+      }
+    }
+    return null;
   }
 
   function isExtensionFrame(element) {
     if (!(element instanceof HTMLIFrameElement)) return false;
     try {
-      return isExtensionHost(new URL(element.src, location.href).hostname);
+      const url = new URL(element.src, location.href);
+      return isSecureUrl(url) && isExtensionHost(url.hostname);
     } catch {
       return false;
     }
+  }
+
+  function hasUserActivation() {
+    if (typeof navigator === 'undefined' || !navigator.userActivation) return true;
+    if (typeof navigator.userActivation.isActive !== 'boolean') return true;
+    return navigator.userActivation.isActive;
+  }
+
+  function isValidForwardedId(id) {
+    return typeof id === 'string' &&
+      id.length > 0 &&
+      id.length <= MAX_FORWARDED_ID_LENGTH &&
+      FORWARDED_ID_PATTERN.test(id);
+  }
+
+  function isValidForwardedDetail(detail) {
+    return typeof detail === 'number' && (detail === 1 || detail === 2);
+  }
+
+  function allowForwardedMessage(source) {
+    if (!source || (typeof source !== 'object' && typeof source !== 'function')) return false;
+    const now = performance.now();
+    let state = forwardedRateLimits.get(source);
+    if (!state || now - state.start >= FORWARDED_RATE_WINDOW) {
+      state = { start: now, count: 0 };
+      forwardedRateLimits.set(source, state);
+    }
+    state.count += 1;
+    return state.count <= MAX_FORWARDED_MESSAGES;
   }
 
   // The supervisor can dispatch its synthetic dblclick on the iframe itself or
@@ -203,6 +296,13 @@
     return player.contains(topmost) || isExtensionOverlayAtPoint(topmost, x, y);
   }
 
+  function isKnownPlayerEmbed() {
+    return (
+      location.hostname === 'player.twitch.tv' ||
+      (typeof location.pathname === 'string' && location.pathname.startsWith('/embed/'))
+    );
+  }
+
   // Pick the largest visible video under the click. Using coordinates instead of
   // "first video on the page" keeps the mini player and the main player separate.
   function videoAtPoint(x, y) {
@@ -213,10 +313,14 @@
       const rect = video.getBoundingClientRect();
       if (rect.width < MIN_VIDEO_WIDTH || rect.height < MIN_VIDEO_HEIGHT) continue;
       if (x < rect.left || x > rect.right || y < rect.top || y > rect.bottom) continue;
+      // Standard Twitch pages can contain preview/hover videos outside a
+      // player. Only known embeds may fall back to a bare video element.
+      if (!video.closest(PLAYER_SELECTOR) && !isKnownPlayerEmbed()) continue;
       if (!isExposedAtPoint(video, x, y)) continue;
+      if (!isVisible(video)) continue;
 
       const style = window.getComputedStyle(video);
-      if (style.display === 'none' || style.visibility === 'hidden') continue;
+      if (style.pointerEvents === 'none') continue;
 
       const area = rect.width * rect.height;
       if (area > bestArea) {
@@ -242,12 +346,31 @@
     );
   }
 
-  function isVisible(element) {
+  function hasVisibleOpacity(element) {
+    let current = element;
+    while (current instanceof Element) {
+      const style = window.getComputedStyle(current);
+      if (style && style.opacity !== undefined && style.opacity !== '') {
+        const opacity = Number(style.opacity);
+        if (Number.isFinite(opacity) && opacity <= 0) return false;
+      }
+      const parent = current.parentElement || current.parent || null;
+      current = parent instanceof Element ? parent : null;
+    }
+    return true;
+  }
+
+  function isRendered(element) {
     if (!element) return false;
     const rect = element.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return false;
     const style = window.getComputedStyle(element);
     return style.display !== 'none' && style.visibility !== 'hidden';
+  }
+
+  function isVisible(element) {
+    if (!isRendered(element)) return false;
+    return hasVisibleOpacity(element);
   }
 
   function shouldIgnore(target) {
@@ -258,14 +381,69 @@
   // Used only for cancelling a pending click. A click over any video rectangle
   // (even one covered by a modal/backdrop) is a new action; a control outside
   // the player is also a new action. Chat text and page background are not.
-  function pointOverAnyVideo(x, y) {
+  function videosAtPoint(x, y) {
+    const result = [];
     for (const video of document.querySelectorAll('video')) {
       if (!isVisible(video)) continue;
       const rect = video.getBoundingClientRect();
       if (rect.width < MIN_VIDEO_WIDTH || rect.height < MIN_VIDEO_HEIGHT) continue;
-      if (x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom) return true;
+      if (x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom) {
+        result.push(video);
+      }
     }
-    return false;
+    return result;
+  }
+
+  function pointOverAnyVideo(x, y) {
+    return videosAtPoint(x, y).length > 0;
+  }
+
+  function associatedVideoForEvent(event) {
+    const target = event.target;
+    if (target instanceof Element) {
+      const direct = target.closest('video');
+      if (direct && (direct.closest(PLAYER_SELECTOR) || isKnownPlayerEmbed())) return direct;
+      const player = target.closest(PLAYER_SELECTOR);
+      if (player) {
+        let fallback = null;
+        for (const video of document.querySelectorAll('video')) {
+          if (video.closest(PLAYER_SELECTOR) !== player) continue;
+          if (isVisible(video)) return video;
+          if (!fallback) fallback = video;
+        }
+        return fallback;
+      }
+    }
+    return videoAtPoint(event.clientX, event.clientY);
+  }
+
+  function videosForFrame(frame) {
+    const result = [];
+    const player = frame.closest(PLAYER_SELECTOR);
+    if (player) {
+      for (const video of document.querySelectorAll('video')) {
+        if (video.closest(PLAYER_SELECTOR) === player) result.push(video);
+      }
+    }
+    const frameRect = frame.getBoundingClientRect();
+    if (frameRect.width > 0 && frameRect.height > 0) {
+      for (const video of document.querySelectorAll('video')) {
+        if (result.includes(video) || !isVisible(video)) continue;
+        if (rectsOverlap(video.getBoundingClientRect(), frameRect)) result.push(video);
+      }
+    }
+    return result;
+  }
+
+  function hasInteractiveHint(target) {
+    if (!(target instanceof Element)) return true;
+    if (target.closest(INTERACTIVE_ROLE_SELECTOR)) return true;
+    if (target.closest('[onclick]')) return true;
+    // tabindex="-1" is programmatic focus, not necessarily an interactive
+    // control; keep it consistent with the extension background heuristic.
+    if (typeof target.tabIndex === 'number' && target.tabIndex >= 0) return true;
+    const style = window.getComputedStyle(target);
+    return style.cursor === 'pointer' || style.cursor === 'grab' || style.cursor === 'grabbing';
   }
 
   function isLikelyInteractive(target) {
@@ -277,12 +455,7 @@
     ) {
       return true;
     }
-    if (target.hasAttribute('onclick')) return true;
-    // tabindex="-1" is programmatic focus, not necessarily an interactive
-    // control; keep it consistent with the extension background heuristic.
-    if (typeof target.tabIndex === 'number' && target.tabIndex >= 0) return true;
-    const style = window.getComputedStyle(target);
-    return style.cursor === 'pointer' || style.cursor === 'grab' || style.cursor === 'grabbing';
+    return hasInteractiveHint(target);
   }
 
   // When the video is paused Twitch renders a full-size "play" button over the
@@ -311,12 +484,19 @@
     return rect.width >= videoRect.width * 0.9 && rect.height >= videoRect.height * 0.9;
   }
 
+  function isVideoSurfaceTarget(target, video) {
+    if (isVideoSurfaceOverlay(target, video)) return true;
+    if (!(target instanceof Element)) return false;
+    if (target === video || video.contains(target)) return true;
+    if (shouldIgnore(target)) return false;
+    return !hasInteractiveHint(target);
+  }
+
   function isVideoClickEvent(event) {
     const video = videoAtPoint(event.clientX, event.clientY);
     if (!video) return null;
     if (isAdPlaying(video)) return null;
-    if (!shouldIgnore(event.target) || isVideoSurfaceOverlay(event.target, video)) return video;
-    return null;
+    return isVideoSurfaceTarget(event.target, video) ? video : null;
   }
 
   // Twitch's own buttons keep the player state in sync, including for live
@@ -354,12 +534,15 @@
   function findPlayerButton(video, selector) {
     const root = video.closest(PLAYER_SELECTOR) || video.parentElement;
     const scoped = root ? root.querySelector(selector) : null;
-    if (scoped && belongsToSamePlayer(scoped, video)) return scoped;
+    // Player controls are often auto-hidden with opacity: 0 while remaining
+    // functional. Use the rendered/layout check here, not the opacity-aware
+    // visual check used for ads and videos.
+    if (scoped && isRendered(scoped) && belongsToSamePlayer(scoped, video)) return scoped;
 
     // Some embeds keep the controls outside the player container. Accept only a
-    // single visible match that is not owned by a different player.
+    // single rendered match that is not owned by a different player.
     const all = Array.from(document.querySelectorAll(selector))
-      .filter(isVisible)
+      .filter(isRendered)
       .filter((button) => belongsToSamePlayer(button, video));
     return all.length === 1 ? all[0] : null;
   }
@@ -393,10 +576,15 @@
   // covered by document.contains(video).
   function pageIdentity() {
     const url = new URL(location.href);
-    // Pathname catches channel/VOD/clip navigation. The channel/video query
-    // params cover player.twitch.tv embeds; harmless hash/query changes (e.g.
-    // a VOD timestamp) must not discard a pending click.
-    return `${url.pathname}\n${url.searchParams.get('channel') || ''}\n${url.searchParams.get('video') || ''}`;
+    // Pathname catches channel/VOD/clip navigation. The channel/video/collection
+    // query params cover player.twitch.tv embeds; harmless hash/query changes
+    // (e.g. a VOD timestamp) must not discard a pending click.
+    return [
+      url.pathname,
+      url.searchParams.get('channel') || '',
+      url.searchParams.get('video') || '',
+      url.searchParams.get('collection') || '',
+    ].join('\n');
   }
 
   // Only actual fullscreen counts. The old rect heuristic treated a large
@@ -426,27 +614,34 @@
     }
   }
 
-  // A queued fullscreen fallback must not fight the user. fullscreenchange
-  // (including Esc) and a new toggle cancel it; the token makes stale callbacks
-  // harmless.
-  let fullscreenToggleToken = 0;
+  // A queued fullscreen fallback must not fight the user. fullscreenchange,
+  // new user actions, and a new toggle cancel it; tokens are per video so a
+  // double click on another player does not discard this player's fallback.
+  const fullscreenToggleTokens = new WeakMap();
+  let fullscreenToggleEpoch = 0;
 
-  function cancelFullscreenFallback() {
-    fullscreenToggleToken++;
+  function cancelFullscreenFallback(video) {
+    if (video) {
+      fullscreenToggleTokens.delete(video);
+      return;
+    }
+    fullscreenToggleEpoch += 1;
   }
 
   function toggleFullscreen(video) {
     const wasFullscreen = isPlayerExpanded(video);
     const identity = pageIdentity();
     const button = findPlayerButton(video, FULLSCREEN_BUTTON_SELECTOR);
-    const token = ++fullscreenToggleToken;
+    const token = {};
+    const epoch = fullscreenToggleEpoch;
+    fullscreenToggleTokens.set(video, token);
 
     if (button && !isButtonDisabled(button)) {
       clickNativeButton(button);
       // Twitch sometimes swallows the click (e.g. while the player is being
       // re-rendered), so verify the result and fall back to the browser API.
       setTimeout(() => {
-        if (token !== fullscreenToggleToken) return;
+        if (fullscreenToggleTokens.get(video) !== token || fullscreenToggleEpoch !== epoch) return;
         // If the clicked video is gone, do not fall back to another player.
         const target = document.contains(video) ? video : null;
         if (!target) return;
@@ -466,6 +661,7 @@
     if (entry.timer) clearTimeout(entry.timer);
     if (entry.cleanup) clearTimeout(entry.cleanup);
     if (pendingClicks.get(entry.video) === entry) pendingClicks.delete(entry.video);
+    lastForwardedClickByVideo.delete(entry.video);
   }
 
   function clearAllPendingClicks() {
@@ -474,22 +670,31 @@
       if (entry.cleanup) clearTimeout(entry.cleanup);
     }
     pendingClicks.clear();
+    forwardedClickEpoch += 1;
   }
 
   // Put playback back into the state it had before the first click of a double
   // click, so a slow double click does not leave the video paused.
-  let playbackRestoreToken = 0;
+  const playbackRestoreTokens = new WeakMap();
+  let playbackRestoreEpoch = 0;
+  const recentSingleClicks = new WeakMap();
 
   // Any other interaction (a control, a key, a scroll) means the user took over,
-  // so a queued restore must not fight them. Pending single clicks are cleared
-  // by onPointerDown/onKeyDown; wheel only cancels the restore, because a scroll
-  // after a click should not discard the click itself.
-  function cancelPlaybackRestore() {
-    playbackRestoreToken++;
+  // so a queued restore must not fight them. The optional video scopes the
+  // cancellation to one player; without it all queued restores are cancelled.
+  function cancelPlaybackRestore(video) {
+    if (video) {
+      playbackRestoreTokens.delete(video);
+      return;
+    }
+    playbackRestoreEpoch += 1;
   }
 
   function applyPlaybackState(video, shouldBePaused, retryDelays = RESTORE_RETRY_DELAYS) {
-    const token = ++playbackRestoreToken;
+    const token = {};
+    const epoch = playbackRestoreEpoch;
+    playbackRestoreTokens.set(video, token);
+    const isActive = () => playbackRestoreTokens.get(video) === token && playbackRestoreEpoch === epoch;
     // Never fall back to "the first video on the page": after SPA navigation or
     // a player re-render that is a different player, not the one we clicked.
     const activeVideo = () => (document.contains(video) ? video : null);
@@ -515,7 +720,7 @@
     // these checks, so the schedule is deliberately short and bounded.
     retryDelays.forEach((delay) => {
       setTimeout(() => {
-        if (token !== playbackRestoreToken) return;
+        if (!isActive()) return;
         const target = activeVideo();
         if (!target) return;
         if (pageIdentity() !== identity) return;
@@ -538,13 +743,17 @@
     // fullscreen again (or scheduling another playback toggle).
     if (detail > 2) return false;
 
-    // A new click always supersedes any pending playback restore.
-    cancelPlaybackRestore();
+    // A new click always supersedes any pending playback restore on this video.
+    cancelPlaybackRestore(video);
 
     const previous = pendingClicks.get(video) || null;
     // A previous entry from another page/stream must not be used for the
     // restore, even if the video element itself was reused.
-    const previousMatches = previous !== null && previous.identity === pageIdentity();
+    const currentIdentity = pageIdentity();
+    const previousMatches = previous !== null && previous.identity === currentIdentity;
+    const recent = recentSingleClicks.get(video) || null;
+    const recentMatches = recent !== null && recent.identity === currentIdentity &&
+      performance.now() - recent.at <= DBLCLICK_REMEMBER_TTL;
     // detail and timeStamp are assigned by the browser when the event happens,
     // so they stay correct even when the page's main thread is busy and the two
     // clicks are processed far apart.
@@ -553,9 +762,14 @@
       (previousMatches && timeStamp - previous.startedAt < DBLCLICK_THRESHOLD);
 
     if (isDoubleClick) {
-      const alreadyToggled = previousMatches && previous.timer === null;
-      const stateBeforeClick = previousMatches ? previous.wasPaused : null;
+      const alreadyToggled = previousMatches
+        ? previous.timer === null
+        : recentMatches;
+      const stateBeforeClick = previousMatches
+        ? previous.wasPaused
+        : (recentMatches ? recent.wasPaused : null);
       clearPendingClick(previous);
+      recentSingleClicks.delete(video);
 
       toggleFullscreen(video);
       if (alreadyToggled && stateBeforeClick !== null) {
@@ -569,6 +783,7 @@
     }
 
     clearPendingClick(previous);
+    recentSingleClicks.delete(video);
 
     const entry = {
       video,
@@ -597,6 +812,11 @@
       // resumed it. applyPlaybackState() toggles only when the state differs and
       // re-checks briefly, so a change applied right after the click is undone.
       // Only the pause direction is verified; see PAUSE_RETRY_DELAYS.
+      recentSingleClicks.set(video, {
+        wasPaused: entry.wasPaused,
+        identity: entry.identity,
+        at: performance.now(),
+      });
       applyPlaybackState(video, !entry.wasPaused, entry.wasPaused ? [] : PAUSE_RETRY_DELAYS);
     }, CLICK_DELAY);
 
@@ -618,8 +838,22 @@
     // Ignore clicks the extension itself dispatched on Twitch's buttons.
     if (clickingNativeButton) return;
 
-    const video = isVideoClickEvent(event);
+    const video = videoAtPoint(event.clientX, event.clientY);
     if (!video) return;
+    const onSurface = isVideoSurfaceTarget(event.target, video);
+
+    // During an ad the extension must not toggle playback, but a click on the
+    // video surface still belongs to the player: swallow it so Twitch's own
+    // handler cannot toggle either. Interactive ad controls keep their native
+    // behavior.
+    if (isAdPlaying(video)) {
+      if (onSurface) {
+        event.stopPropagation();
+        event.stopImmediatePropagation();
+      }
+      return;
+    }
+    if (!onSurface) return;
 
     // Twitch reacts to the same click on its own (it toggles playback on VODs
     // and enters fullscreen on double click), which caused a double toggle.
@@ -660,10 +894,9 @@
       video &&
       document.contains(video) &&
       target instanceof Element &&
-      player &&
-      player.contains(target) &&
+      (!player || player.contains(target)) &&
       !target.closest(MODAL_SELECTOR) &&
-      (!shouldIgnore(target) || isVideoSurfaceOverlay(target, video)),
+      isVideoSurfaceTarget(target, video),
     );
 
     lastHandledDoubleClickTime = null;
@@ -744,14 +977,18 @@
   }
 
   function postClickToParent(x, y, detail, id) {
+    const targetOrigin = parentTargetOrigin();
+    if (!targetOrigin) return;
     window.parent.postMessage(
       { type: EXTENSION_CLICK_MESSAGE, x, y, detail, id },
-      parentTargetOrigin(),
+      targetOrigin,
     );
   }
 
   function postCancelToParent() {
-    window.parent.postMessage({ type: EXTENSION_CANCEL_MESSAGE }, parentTargetOrigin());
+    const targetOrigin = parentTargetOrigin();
+    if (!targetOrigin) return;
+    window.parent.postMessage({ type: EXTENSION_CANCEL_MESSAGE }, targetOrigin);
   }
 
   function createForwardedClickId() {
@@ -764,21 +1001,22 @@
   // than one nested frame. Handling the copies separately would look like a
   // double click to the player (which toggles fullscreen instead of playback).
   function isDuplicateForwardedClick(id) {
-    if (typeof id !== 'string' || !id) return false;
+    if (!isValidForwardedId(id)) return false;
 
     const now = performance.now();
     const previous = seenForwardedClicks.get(id);
     if (previous !== undefined && now - previous < FORWARDED_CLICK_TTL) return true;
 
-    seenForwardedClicks.set(id, now);
-    if (seenForwardedClicks.size > MAX_FORWARDED_CLICKS) {
-      const cutoff = now - FORWARDED_CLICK_TTL;
-      for (const [key, at] of seenForwardedClicks) {
-        if (at < cutoff || seenForwardedClicks.size > MAX_FORWARDED_CLICKS) {
-          seenForwardedClicks.delete(key);
-        }
-      }
+    const cutoff = now - FORWARDED_CLICK_TTL;
+    for (const [key, at] of seenForwardedClicks) {
+      if (at < cutoff) seenForwardedClicks.delete(key);
     }
+    while (seenForwardedClicks.size >= MAX_FORWARDED_CLICKS) {
+      const oldest = seenForwardedClicks.keys().next().value;
+      if (oldest === undefined) break;
+      seenForwardedClicks.delete(oldest);
+    }
+    seenForwardedClicks.set(id, now);
     return false;
   }
 
@@ -786,38 +1024,66 @@
   // position is relative to its own viewport and has to be mapped back into this
   // document before the video under the cursor can be found.
   function onExtensionFrameClick(event) {
+    if (!event.isTrusted) return;
     const data = event.data;
     if (!data || (data.type !== EXTENSION_CLICK_MESSAGE && data.type !== EXTENSION_CANCEL_MESSAGE)) return;
     if (!isExtensionOrigin(event.origin)) return;
 
     const frame = event.source ? frameFromSource(event.source) : null;
     if (!frame || !isExtensionFrame(frame)) return;
+    if (!allowForwardedMessage(event.source)) return;
+    if (!hasUserActivation()) return;
 
     // A click on an extension control is not a pass-through click, but it is a
-    // new user action: it must cancel a pending player click and restore.
+    // new user action for the player under that frame. Cancel only that
+    // player's pending/restore state, never another player's state.
     if (data.type === EXTENSION_CANCEL_MESSAGE) {
-      cancelPlaybackRestore();
-      clearAllPendingClicks();
+      for (const video of videosForFrame(frame)) {
+        cancelPlaybackRestore(video);
+        cancelFullscreenFallback(video);
+        clearPendingClick(pendingClicks.get(video));
+        lastForwardedClickByVideo.delete(video);
+      }
       return;
     }
 
-    if (isDuplicateForwardedClick(data.id)) return;
-
+    // Validate the complete click payload before touching the dedup map or
+    // player state. A lone detail=2 without a prior forwarded click is not a
+    // double click; reject it instead of letting a frame inject fullscreen.
+    const detail = data.detail;
+    if (!isValidForwardedDetail(detail)) return;
+    if (!isValidForwardedId(data.id)) return;
     const point = pointInFrame(frame, data.x, data.y);
     if (!point) return;
 
     const video = videoAtPoint(point.x, point.y);
     if (!video || isAdPlaying(video)) return;
 
-    // Only a normal click (1) or a double click (2) is meaningful. Reject
-    // non-numeric, missing, forged, or out-of-range values instead of turning
-    // them into fullscreen.
-    const detail = data.detail;
-    if (typeof detail !== 'number' || (detail !== 1 && detail !== 2)) return;
+    const now = performance.now();
+    if (detail === 2) {
+      const prior = lastForwardedClickByVideo.get(video);
+      if (
+        !prior ||
+        prior.source !== event.source ||
+        prior.epoch !== forwardedClickEpoch ||
+        now - prior.at > DBLCLICK_REMEMBER_TTL
+      ) {
+        return;
+      }
+    }
+    if (isDuplicateForwardedClick(data.id)) return;
 
-    // The timestamp cannot be reused: each document has its own time origin.
-    if (detail === 2) lastForwardedDoubleClickTime = performance.now();
-    handleVideoClick(video, detail, performance.now());
+    const handled = handleVideoClick(video, detail, now);
+    if (detail === 1 && !handled) {
+      lastForwardedClickByVideo.set(video, {
+        source: event.source,
+        at: now,
+        epoch: forwardedClickEpoch,
+      });
+    } else {
+      lastForwardedClickByVideo.delete(video);
+    }
+    if (handled) lastForwardedDoubleClickTime = performance.now();
   }
 
   // Only a click on the extension's non-interactive background should pass
@@ -836,12 +1102,12 @@
     // extension, not to the player behind it.
     if (
       target.closest(
-        'canvas, video, img, svg, input, textarea, select, button, a, label, summary, [contenteditable="true"], [draggable="true"], [tabindex]:not([tabindex="-1"]), [role="button"], [role="link"], [role="slider"], [role="menu"], [role="menubar"], [role="menuitem"], [role="checkbox"], [role="switch"], [role="textbox"], [role="combobox"], [role="tab"], [role="option"], [role="radio"], [role="radiogroup"], [role="application"], [role="grid"], [role="listbox"], [role="dialog"], [role="alertdialog"]',
+        `canvas, video, input, textarea, select, button, a, label, summary, [contenteditable="true"], [draggable="true"], [tabindex]:not([tabindex="-1"]), ${INTERACTIVE_ROLE_SELECTOR}`,
       )
     ) {
       return false;
     }
-    if (target.hasAttribute('onclick')) return false;
+    if (target.closest('[onclick]')) return false;
 
     const style = window.getComputedStyle(target);
     if (style.cursor === 'pointer' || style.cursor === 'grab' || style.cursor === 'grabbing') {
@@ -883,18 +1149,22 @@
     // arrive from a child frame. Map it into this document and pass it further
     // up: the video is only known to the page that owns the player.
     window.addEventListener('message', (event) => {
+      if (!event.isTrusted) return;
       const data = event.data;
       if (!data || (data.type !== EXTENSION_CLICK_MESSAGE && data.type !== EXTENSION_CANCEL_MESSAGE)) return;
       if (!isExtensionOrigin(event.origin)) return;
 
       const frame = event.source ? frameFromSource(event.source) : null;
       if (!frame || !isExtensionFrame(frame)) return;
+      if (!allowForwardedMessage(event.source)) return;
+      if (!hasUserActivation()) return;
 
       if (data.type === EXTENSION_CANCEL_MESSAGE) {
         postCancelToParent();
         return;
       }
 
+      if (!isValidForwardedDetail(data.detail) || !isValidForwardedId(data.id)) return;
       const point = pointInFrame(frame, data.x, data.y);
       if (!point) return;
 
@@ -908,35 +1178,64 @@
   // another action, so stale pending toggles must not fire later.
   function onPointerDown(event) {
     if (!event.isTrusted) return;
-    cancelPlaybackRestore();
+    const targetVideo = associatedVideoForEvent(event);
+    if (targetVideo) {
+      cancelPlaybackRestore(targetVideo);
+      cancelFullscreenFallback(targetVideo);
+    } else {
+      cancelPlaybackRestore();
+      cancelFullscreenFallback();
+    }
+
     if (event.button !== 0) {
-      clearAllPendingClicks();
+      if (targetVideo) clearPendingClick(pendingClicks.get(targetVideo));
+      else clearAllPendingClicks();
       return;
     }
-    // No geometry work unless a delayed click actually exists.
-    if (pendingClicks.size === 0) return;
 
-    // A click on the video itself starts a video click; keep its pending entry
-    // so a second click can still become a double click. A control, a modal, a
-    // covered video area, or any other interactive element means the user chose
-    // another action. Chat text and the page background are left alone.
-    if (isVideoClickEvent(event)) return;
+    // A click on the video itself starts a video click; keep that video's
+    // pending entry so a second click can still become a double click. A
+    // control, a modal, a covered video area, or another interactive element
+    // means the user chose another action for the associated player only.
+    if (targetVideo) {
+      if (isVideoClickEvent(event)) return;
+      clearPendingClick(pendingClicks.get(targetVideo));
+      return;
+    }
+
+    // No pending state survives a pointerdown outside every player when the
+    // point is over a video or the clicked UI element is interactive. Chat
+    // text and the page background are left alone.
+    if (pendingClicks.size === 0) return;
     const target = event.target;
-    if (!(target instanceof Element)) return;
-    if (pointOverAnyVideo(event.clientX, event.clientY) || isLikelyInteractive(target)) {
+    if (
+      pointOverAnyVideo(event.clientX, event.clientY) ||
+      (target instanceof Element && isLikelyInteractive(target))
+    ) {
       clearAllPendingClicks();
     }
   }
 
   // A key press means the user took over (Space, shortcuts, chat, ...). It must
-  // cancel both the pending toggle and the queued playback restore.
+  // cancel the pending toggle, the queued playback restore, and the queued
+  // fullscreen fallback.
   function onKeyDown(event) {
     if (!event.isTrusted) return;
     cancelPlaybackRestore();
     clearAllPendingClicks();
-    // Esc is an explicit request to leave fullscreen; do not let the queued
-    // fallback re-enter it a moment later.
-    if (event.key === 'Escape') cancelFullscreenFallback();
+    cancelFullscreenFallback();
+  }
+
+  function onWheel(event) {
+    if (!event.isTrusted) return;
+    const video = associatedVideoForEvent(event);
+    if (video) cancelPlaybackRestore(video);
+    else cancelPlaybackRestore();
+  }
+
+  function onFullscreenChange(event) {
+    if (!event.isTrusted) return;
+    cancelFullscreenFallback();
   }
 
   // Extension overlays are rendered in their own cross-origin document on top of
@@ -962,6 +1261,6 @@
   // charge, so queued actions must stop instead of fighting them.
   document.addEventListener('pointerdown', onPointerDown, true);
   document.addEventListener('keydown', onKeyDown, true);
-  document.addEventListener('wheel', cancelPlaybackRestore, true);
-  document.addEventListener('fullscreenchange', cancelFullscreenFallback, true);
+  document.addEventListener('wheel', onWheel, true);
+  document.addEventListener('fullscreenchange', onFullscreenChange, true);
 })();

@@ -56,7 +56,7 @@
 
 ### Testability (F-25)
 
-- Added `tests/content.test.js`: 48 Node built-in tests using `node:test`, a mock DOM, and fake timers. No npm dependencies, no bundler.
+- Added `tests/content.test.js`: 48 Node built-in tests at that stage (current suite: 95) using `node:test`, a mock DOM, and fake timers. No npm dependencies, no bundler.
 - Added `tests/README.md` with run instructions, coverage, and limitations.
 
 ### Selectors (F-26)
@@ -85,7 +85,7 @@
 
 - `node --check src/content.js` — OK.
 - `manifest.json` parse — OK.
-- `node --test tests/content.test.js` — 48/48 pass.
+- `node --test tests/content.test.js` - 48/48 pass at that stage (current 95/95).
 - External mock harness — 59/59 assertions.
 - Real browser (Google Chrome for Testing 157.0.8103.78, unpacked extension) - 25 PASS + 1 BLOCKED (no ad insertion); branded Chrome 157.0.8103.79 (CDP `Extensions.loadUnpacked`) - 22 PASS + 4 BLOCKED, 0 FAIL; overlay button remains manual-confirmation; see `BROWSER_TEST_REPORT.md`.
 - Branded Chrome ignores `--load-extension` in this environment, but the extension loads and runs through CDP `Extensions.loadUnpacked`.
